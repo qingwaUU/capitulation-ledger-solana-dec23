@@ -1,30 +1,37 @@
-"""Breadth-Gated Dual-Sleeve Ledger — Hourly Solana (att4).
+"""Confirmed Capitulation + Scale-Out Ledger — Hourly Solana (att5).
 
 A deterministic, long-only trading bot for the make.fun bars-replay/v1
 environment, built for a short scored window (72 hourly bars) that may
-start cold, with no warm-up history.  Two sleeves share one book:
+start cold, with no warm-up history.
 
-* Washout sleeve: buy capitulation.  Down 6%+ over 24 hours buys at
-  the 25% per-symbol weight cap, down 3.5%+ buys half size; before a
-  24-hour return exists, 6h/12h cold-start scales buy half size.
-  Every washout entry requires the latest hour to have stopped
-  falling, which keeps entries out of the steepest falling knife.
-* Momentum sleeve: when market breadth is risk-on (median 12h return
-  positive and at least five of seven names up over 12h), idle cash
-  buys the strongest 12h names at cap weight instead of sitting out
-  a trend.  A dip-only book forfeits a rising window and cannot beat
-  buy-and-hold there; this sleeve exists for that regime.
+What changed versus earlier attempts, and why:
 
-Exits are sleeve-aware: washout positions rotate fast (+4.5%
-take-profit, trailing give-back, 12-bar time stop) while momentum
-positions ride (+8% take-profit, wider trail, 24-bar time stop, exit
-when the 12h trend turns negative).  Both share a 5.5% stop.  A
-trade-count guard keeps the >= 8 trades guardrail satisfied in a
-quiet window.
+* No momentum sleeve.  Chasing 12-hour strength at cap weight was
+  tried and falsified: it buys local tops, churns fees, and ties up
+  the capital capitulation entries need.  This book only buys
+  capitulation.
+* Bounce-confirmed entry.  A deep drop alone is not a buy; the
+  latest hour must also have stabilised (down at most 0.4%, tighter
+  than the 0.5% used before; a fully green hour proved too strict
+  in local replay and missed the bounce).  Confirmation gives up a
+  slice of the bounce in exchange for not catching the knife
+  mid-fall, which is where drawdown came from.
+* Excess-drop ranking.  Candidates are ranked by how far they fell
+  beyond the median name, preferring idiosyncratic capitulation over
+  market-wide beta sell-offs where everything falls together.
+* Scale-out exits.  Half the position is banked at +3.5% once; the
+  remainder rides under a trailing give-back instead of an
+  all-or-nothing exit that hands the whole bounce back.  When the
+  24-hour return has recovered and the position is green, the
+  mean-reversion thesis is complete and the position closes.
 
-Everything is decided from recorded bar history only: no clock, no
-environment, no randomness, and symbols are always iterated in a
-fixed sorted order, so replays are bit-for-bit reproducible.
+Cold-start scales (6h/12h) let the bot trade a window that begins
+with no history: a 2%+ 6-hour drop buys cap size immediately (a
+72-bar window cannot wait), a 3%+ 12-hour drop buys half size and
+tops up to cap when a 24-hour deep washout confirms.  Everything is decided from recorded
+bar history only: no clock, no environment, no randomness, symbols
+always iterated in a fixed sorted order, so replays reproduce
+bit-for-bit.
 """
 
 import math
@@ -45,41 +52,27 @@ EXPOSURE_CAP = 0.985  # total exposure may not exceed 98.5% of equity
 BUY_SLIPPAGE_BPS = 150
 SELL_SLIPPAGE_BPS = 150
 MAX_IMPACT_BPS = 80
-MAX_POSITIONS = 5  # both sleeves can coexist
+MAX_POSITIONS = 4
 CAP_WEIGHT = 0.245  # full size, just under the 25% per-symbol cap
-HALF_WEIGHT = 0.1225  # half size: shallow washouts, cold start
-STAB_R1 = -0.005  # washout: latest hour may fall at most 0.5%
+HALF_WEIGHT = 0.1225  # half size: cold-start scales before r24 exists
 
-# Washout thresholds by lookback scale.
-WASH_R24_DEEP = -0.06
-WASH_R24 = -0.035
-WASH_R12 = -0.03
-WASH_R6 = -0.02
+# Capitulation thresholds.  Deep only: shallow dips diluted the edge.
+WASH_R24 = -0.05  # down 5%+ over 24h at cap weight
+WASH_DD24 = -0.08  # or 8%+ below the 24h high
+WASH_R12 = -0.03  # cold start: down 3%+ over 12h, half size
+WASH_R6 = -0.02  # cold start: down 2%+ over 6h, cap size (fast window)
+CONFIRM_R1 = -0.004  # confirmation: latest hour down at most 0.4%
 
-# Momentum sleeve: breadth gate and per-name qualification.
-MOM_MEDIAN_R12 = 0.003  # median 12h return must exceed +0.3%
-MOM_BREADTH = 5  # at least 5 of 7 names positive over 12h
-MOM_MIN_R12 = 0.015  # the name itself up at least +1.5% over 12h
-MOM_MAX_R1_DROP = -0.01  # and not falling more than 1% this hour
-
-# Sleeve-aware exits.
-EXIT_RULES = {
-    "washout": {
-        "take_profit": 0.045,
-        "trail_arm": 0.03,
-        "trail_giveback": 0.025,
-        "time_stop": 12,
-    },
-    "momentum": {
-        "take_profit": 0.08,
-        "trail_arm": 0.05,
-        "trail_giveback": 0.03,
-        "time_stop": 24,
-    },
-}
-STOP_LOSS = 0.055
+# Scale-out exit rules.
+SCALE_OUT_PNL = 0.035  # bank half the position at +3.5%, once
+TAKE_PROFIT = 0.07  # remainder closes at +7%
+TRAIL_ARM = 0.05  # trail arms once peak is +5% over entry
+TRAIL_GIVEBACK = 0.025  # close on a 2.5% fall from that peak
+TIME_STOP = 18  # bars; slower rotation than a 12-bar churn
+STOP_LOSS = 0.065  # wide: tight stops whipsaw out of washout bounces
 STOP_MIN_HELD = 3
-COOLDOWN_BARS = 1  # bars to wait before re-entering a sold symbol
+RECOVERED_R24 = -0.01  # r24 back above -1%: thesis complete
+COOLDOWN_BARS = 2  # bars to wait before re-entering a sold symbol
 
 
 class Ledger:
@@ -87,8 +80,7 @@ class Ledger:
 
     def __init__(self):
         self.history = {s: [] for s in SYMBOLS}  # closes, oldest first
-        self.meta = {}  # symbol -> {entry_seq, peak, entry_close, sleeve}
-        self.pending_sleeve = {}  # symbol -> sleeve of the buy in flight
+        self.meta = {}  # symbol -> {entry_seq, peak, entry_close, scaled}
         self.cooldown_until = {}  # symbol -> first seq re-entry allowed
         self.orders_sent = 0  # proxy for the trade count
         self.scored_bars = 0  # non-warmup bars seen so far
@@ -131,6 +123,14 @@ def features(closes):
     }
 
 
+def _median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
 def _record_bars(batch):
     """Append this batch's closes to per-symbol history (ratios only)."""
     for bar in batch.get("bars", []):
@@ -155,7 +155,7 @@ def _sync_positions(state, feats):
                 "entry_seq": state.seq,
                 "peak": close,
                 "entry_close": close,
-                "sleeve": LEDGER.pending_sleeve.pop(symbol, "washout"),
+                "scaled": False,
             }
         elif holding is None and symbol in LEDGER.meta:
             del LEDGER.meta[symbol]
@@ -206,7 +206,7 @@ class Planner:
             if order["symbol"] not in self.state.positions
         )
 
-    def plan_buy(self, symbol, target_micro, sleeve):
+    def plan_buy(self, symbol, target_micro):
         """Plan a buy of up to target_micro under every cap."""
         state = self.state
         if symbol in self.exiting or symbol in self.bought:
@@ -231,13 +231,27 @@ class Planner:
         self.bought.add(symbol)
         self.exposure += amount
         self.cash_left -= amount
-        if symbol not in state.positions:
-            LEDGER.pending_sleeve[symbol] = sleeve
         return True
 
 
+def _sell_order(symbol, qty):
+    return {
+        "side": "sell",
+        "symbol": symbol,
+        "qty": qty,
+        "max_slippage_bps": SELL_SLIPPAGE_BPS,
+    }
+
+
 def _exit_orders(state, feats):
-    """Full-position sells under the sleeve-aware exit rules."""
+    """Scale-out, trailing, recovery, stop and time-stop sells.
+
+    Returns (orders, fully_exiting).  A half scale-out is not a full
+    exit: the symbol stays held, is not cooled down, and may not be
+    topped up on the same bar (the planner sees it in `exiting` only
+    for full exits; scale-out symbols are returned separately via
+    the scaled flag so entries skip them this bar).
+    """
     orders = []
     exiting = set()
     for symbol in SYMBOLS:
@@ -250,143 +264,98 @@ def _exit_orders(state, feats):
                 "entry_seq": state.seq,
                 "peak": 0.0,
                 "entry_close": 0.0,
-                "sleeve": "washout",
+                "scaled": False,
             },
         )
-        rules = EXIT_RULES[meta["sleeve"]]
         held = state.seq - meta["entry_seq"]
         pnl = _pnl(state, symbol)
         f = feats.get(symbol)
         trailing = (
             f is not None
             and meta["entry_close"] > 0
-            and meta["peak"] / meta["entry_close"] - 1.0
-            >= rules["trail_arm"]
-            and f["close"] <= meta["peak"] * (1.0 - rules["trail_giveback"])
+            and meta["peak"] / meta["entry_close"] - 1.0 >= TRAIL_ARM
+            and f["close"] <= meta["peak"] * (1.0 - TRAIL_GIVEBACK)
         )
-        trend_dead = (
-            meta["sleeve"] == "momentum"
+        recovered = (
+            f is not None
+            and f["r24"] is not None
+            and f["r24"] > RECOVERED_R24
+            and pnl > 0.0
             and held >= 4
-            and f is not None
-            and f["r12"] is not None
-            and f["r12"] < 0.0
         )
         if (
-            pnl >= rules["take_profit"]
+            pnl >= TAKE_PROFIT
             or (pnl <= -STOP_LOSS and held >= STOP_MIN_HELD)
-            or held >= rules["time_stop"]
+            or held >= TIME_STOP
             or trailing
-            or trend_dead
+            or recovered
         ):
-            orders.append(
-                {
-                    "side": "sell",
-                    "symbol": symbol,
-                    "qty": holding.qty,
-                    "max_slippage_bps": SELL_SLIPPAGE_BPS,
-                }
-            )
+            orders.append(_sell_order(symbol, holding.qty))
             exiting.add(symbol)
+        elif pnl >= SCALE_OUT_PNL and not meta["scaled"]:
+            half = holding.qty // 2
+            if half > 0:
+                orders.append(_sell_order(symbol, half))
+                meta["scaled"] = True
     return orders, exiting
 
 
-def _washout_signal(f):
-    """Washout entry for one symbol: (qualifies, score, target weight).
+def _capitulation_signal(f, median_r24):
+    """Entry signal for one symbol: (qualifies, score, target weight).
 
-    The lookback scale adapts to how much history exists, so the bot
-    can trade a cold-start window from bar 6 instead of waiting for
-    a 24-hour return.  Deep capitulation buys cap weight; a shallower
-    washout buys half size and can be topped up if it deepens.
+    Deep drop plus a stabilised latest hour.  Score rewards the excess
+    drop beyond the median name (idiosyncratic capitulation) and
+    drawdown from the 24h high.  Cold-start scales buy half size.
     """
-    if f["r1"] < STAB_R1:
+    if f["r1"] < CONFIRM_R1:
         return False, 0.0, 0.0
     if f["r24"] is not None:
-        if f["r24"] <= WASH_R24_DEEP:
-            return True, -(f["r24"] + f["dd24"]), CAP_WEIGHT
-        return f["r24"] <= WASH_R24, -(f["r24"] + f["dd24"]), HALF_WEIGHT
+        qualifies = f["r24"] <= WASH_R24 or f["dd24"] <= WASH_DD24
+        excess = median_r24 - f["r24"] if median_r24 is not None else -f["r24"]
+        return qualifies, excess - f["dd24"], CAP_WEIGHT
     if f["r12"] is not None:
         return f["r12"] <= WASH_R12, -2.0 * f["r12"], HALF_WEIGHT
-    return f["r6"] <= WASH_R6, -3.0 * f["r6"], HALF_WEIGHT
+    return f["r6"] <= WASH_R6, -3.0 * f["r6"], CAP_WEIGHT
 
 
-def _risk_on(feats):
-    """Breadth gate: is the tape trending up broadly enough to ride?"""
-    r12s = sorted(
-        f["r12"] for f in feats.values() if f["r12"] is not None
-    )
-    if len(r12s) < 5:
-        return False
-    mid = len(r12s) // 2
-    if len(r12s) % 2:
-        median = r12s[mid]
-    else:
-        median = 0.5 * (r12s[mid - 1] + r12s[mid])
-    breadth = sum(1 for r in r12s if r > 0.0)
-    return median > MOM_MEDIAN_R12 and breadth >= MOM_BREADTH
+def _entries(state, feats, planner, scaled_this_bar):
+    """Capitulation buys, deepest excess drop first.
 
-
-def _entry_sleeves(state, feats, planner):
-    """Washout buys first (deepest first), then momentum fills the book.
-
-    A held washout name that still qualifies and sits below 23.5% of
-    equity is topped back up toward its tier weight; that is how a
-    half-size entry grows into a full position if the washout deepens
-    or the 24-hour signal arrives.  Momentum names are only opened
-    when the breadth gate is risk-on, ranked by volatility-adjusted
-    12h strength, and never displace a washout buy.
+    A held name that still qualifies below its tier weight is topped
+    up (how a cold-start half position grows to cap once a 24h deep
+    washout confirms), but never on a bar where it just scaled out.
     """
-    washouts = []
+    r24s = [f["r24"] for f in feats.values() if f["r24"] is not None]
+    median_r24 = _median(r24s) if len(r24s) >= 3 else None
+    candidates = []
     for symbol in SYMBOLS:
         f = feats.get(symbol)
-        if f is None:
+        if f is None or symbol in scaled_this_bar:
             continue
         if state.seq < LEDGER.cooldown_until.get(symbol, -1):
             continue
-        qualifies, score, weight = _washout_signal(f)
+        qualifies, score, weight = _capitulation_signal(f, median_r24)
         if qualifies:
-            washouts.append((symbol, score, weight))
-    washouts.sort(key=lambda c: (-c[1], c[0]))
+            candidates.append((symbol, score, weight))
+    candidates.sort(key=lambda c: (-c[1], c[0]))
 
-    for symbol, _score, weight in washouts:
+    for symbol, _score, weight in candidates:
         if symbol in state.positions:
             value = _position_value(state, symbol)
             target = weight * state.equity
-            # Only top up on a real shortfall, never churn small
-            # rebalances that just pay fees and slippage.
             if value < 0.85 * min(target, 0.235 * state.equity):
-                planner.plan_buy(symbol, target - value, "washout")
+                planner.plan_buy(symbol, target - value)
         elif planner.held_count() < MAX_POSITIONS:
-            planner.plan_buy(symbol, weight * state.equity, "washout")
-
-    if not _risk_on(feats):
-        return
-    momentum = []
-    for symbol in SYMBOLS:
-        f = feats.get(symbol)
-        if f is None or symbol in state.positions:
-            continue
-        if state.seq < LEDGER.cooldown_until.get(symbol, -1):
-            continue
-        if f["r12"] is None or f["r12"] < MOM_MIN_R12:
-            continue
-        if f["r1"] < MOM_MAX_R1_DROP:
-            continue
-        score = f["r12"] / (f["vol"] + 0.002)
-        momentum.append((symbol, score))
-    momentum.sort(key=lambda c: (-c[1], c[0]))
-
-    for symbol, _score in momentum:
-        if planner.held_count() >= MAX_POSITIONS:
-            break
-        planner.plan_buy(symbol, CAP_WEIGHT * state.equity, "momentum")
+            planner.plan_buy(symbol, weight * state.equity)
 
 
 def _trade_count_guard(state, feats, planner):
     """Trade-count guard: stay above the >= 8 trades guardrail.
 
     From scored bar 36 on, if fewer than eight orders have been
-    sent, buy the two strongest 6-hour movers in $900 probe size.
-    Their exits create the remaining trades.
+    sent, buy the two deepest 6-hour dips in $900 probe size; their
+    exits create the remaining trades.  Dips, not strength: this
+    book never chases.
     """
     if LEDGER.scored_bars < 36 or LEDGER.orders_sent >= 8:
         return
@@ -394,13 +363,13 @@ def _trade_count_guard(state, feats, planner):
         return
     ranked = sorted(
         (s for s in SYMBOLS if s in feats and s not in state.positions),
-        key=lambda s: (-feats[s]["r6"], s),
+        key=lambda s: (feats[s]["r6"], s),
     )
     taken = 0
     for symbol in ranked:
         if taken >= 2 or planner.held_count() >= MAX_POSITIONS:
             break
-        if planner.plan_buy(symbol, 900 * MICRO, "washout"):
+        if planner.plan_buy(symbol, 900 * MICRO):
             taken += 1
 
 
@@ -419,8 +388,11 @@ def on_batch(state, batch):
     LEDGER.scored_bars += 1
 
     sells, exiting = _exit_orders(state, feats)
+    scaled_this_bar = {
+        order["symbol"] for order in sells if order["symbol"] not in exiting
+    }
     planner = Planner(state, exiting)
-    _entry_sleeves(state, feats, planner)
+    _entries(state, feats, planner, scaled_this_bar)
     _trade_count_guard(state, feats, planner)
 
     orders = list(sells)
@@ -428,8 +400,8 @@ def on_batch(state, batch):
         if len(orders) >= MAX_ORDERS_PER_BAR:
             break
         orders.append(order)
-    for order in sells:
-        LEDGER.cooldown_until[order["symbol"]] = state.seq + COOLDOWN_BARS
+    for symbol in exiting:
+        LEDGER.cooldown_until[symbol] = state.seq + COOLDOWN_BARS
     LEDGER.orders_sent += len(orders)
     return orders
 
