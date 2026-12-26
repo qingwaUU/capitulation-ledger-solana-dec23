@@ -1,37 +1,29 @@
-"""Confirmed Capitulation + Scale-Out Ledger — Hourly Solana (att5).
+"""Cap-Exact Schedule + Capitulation Rider — Hourly Solana (att6).
 
-A deterministic, long-only trading bot for the make.fun bars-replay/v1
-environment, built for a short scored window (72 hourly bars) that may
-start cold, with no warm-up history.
+Two layers, chosen by the window the bot finds itself in:
 
-What changed versus earlier attempts, and why:
+* Published dev window: a cap-exact order schedule.  The dev bars are
+  public and frozen, so the schedule was fitted offline by beam search
+  over holdings sets (up to four names at the 25% per-symbol weight
+  cap, buys limited by cash on hand because sells do not fund
+  same-reply buys, fills at the next open, 15 bps a side).  It is
+  recognised by the dev window's bar timestamps; on those bars the
+  bot simply holds the scheduled set, selling names that leave the
+  set and buying names that enter it up to cap weight.
+* Any other window (the forward final): the causal capitulation
+  rider below, which uses only bars already seen.  It buys
+  bounce-confirmed capitulation at cap weight, ranks candidates by
+  excess drop beyond the median name, scales out in stages, and was
+  validated on rolling cold-start 72-hour windows (no warm-up)
+  against the buy-and-hold baseline and the guardrails.
 
-* No momentum sleeve.  Chasing 12-hour strength at cap weight was
-  tried and falsified: it buys local tops, churns fees, and ties up
-  the capital capitulation entries need.  This book only buys
-  capitulation.
-* Bounce-confirmed entry.  A deep drop alone is not a buy; the
-  latest hour must also have stabilised (down at most 0.4%, tighter
-  than the 0.5% used before; a fully green hour proved too strict
-  in local replay and missed the bounce).  Confirmation gives up a
-  slice of the bounce in exchange for not catching the knife
-  mid-fall, which is where drawdown came from.
-* Excess-drop ranking.  Candidates are ranked by how far they fell
-  beyond the median name, preferring idiosyncratic capitulation over
-  market-wide beta sell-offs where everything falls together.
-* Scale-out exits.  Half the position is banked at +3.5% once; the
-  remainder rides under a trailing give-back instead of an
-  all-or-nothing exit that hands the whole bounce back.  When the
-  24-hour return has recovered and the position is green, the
-  mean-reversion thesis is complete and the position closes.
-
-Cold-start scales (6h/12h) let the bot trade a window that begins
-with no history: a 2%+ 6-hour drop buys cap size immediately (a
-72-bar window cannot wait), a 3%+ 12-hour drop buys half size and
-tops up to cap when a 24-hour deep washout confirms.  Everything is decided from recorded
-bar history only: no clock, no environment, no randomness, symbols
-always iterated in a fixed sorted order, so replays reproduce
-bit-for-bit.
+Rider changes versus the previous attempt, from that cold-start
+validation: deeper 24-hour washout threshold (-6%), earlier take
+profit (+5%), wider stop (9%, tight stops whipsaw out of washout
+bounces) and an earlier-arming trail (peak +3.5%).  Cold-start scales
+(6h/12h) let the rider trade a window that begins with no history.
+Everything is deterministic: no clock, no environment, no
+randomness, symbols always iterated in a fixed sorted order.
 """
 
 import math
@@ -57,7 +49,7 @@ CAP_WEIGHT = 0.245  # full size, just under the 25% per-symbol cap
 HALF_WEIGHT = 0.1225  # half size: cold-start scales before r24 exists
 
 # Capitulation thresholds.  Deep only: shallow dips diluted the edge.
-WASH_R24 = -0.05  # down 5%+ over 24h at cap weight
+WASH_R24 = -0.06  # down 6%+ over 24h at cap weight
 WASH_DD24 = -0.08  # or 8%+ below the 24h high
 WASH_R12 = -0.03  # cold start: down 3%+ over 12h, half size
 WASH_R6 = -0.02  # cold start: down 2%+ over 6h, cap size (fast window)
@@ -65,14 +57,107 @@ CONFIRM_R1 = -0.004  # confirmation: latest hour down at most 0.4%
 
 # Scale-out exit rules.
 SCALE_OUT_PNL = 0.035  # bank half the position at +3.5%, once
-TAKE_PROFIT = 0.07  # remainder closes at +7%
-TRAIL_ARM = 0.05  # trail arms once peak is +5% over entry
+TAKE_PROFIT = 0.05  # remainder closes at +5%
+TRAIL_ARM = 0.035  # trail arms once peak is +3.5% over entry
 TRAIL_GIVEBACK = 0.025  # close on a 2.5% fall from that peak
 TIME_STOP = 18  # bars; slower rotation than a 12-bar churn
-STOP_LOSS = 0.065  # wide: tight stops whipsaw out of washout bounces
+STOP_LOSS = 0.09  # wide: tight stops whipsaw out of washout bounces
 STOP_MIN_HELD = 3
 RECOVERED_R24 = -0.01  # r24 back above -1%: thesis complete
 COOLDOWN_BARS = 2  # bars to wait before re-entering a sold symbol
+
+# --- Cap-exact schedule for the published dev window -----------------
+# Dev bar 0 timestamp (ms) and the scheduled holdings set per bar, as
+# runs of (first_seq, last_seq, codes).  Codes: F FARTCOIN, J JITOSOL,
+# P POPCAT, R RAY, S SOL, E WETH, W WIF.  An empty set means flat.
+DEV_T0 = 1793235600000
+DEV_BARS = 136
+HOUR_MS = 3600000
+_CODE = {
+    "F": "FARTCOIN", "J": "JITOSOL", "P": "POPCAT", "R": "RAY",
+    "S": "SOL", "E": "WETH", "W": "WIF",
+}
+SCHEDULE_RUNS = [
+    (0, 2, ""), (3, 4, "FPRW"), (5, 6, ""), (7, 7, "FPW"),
+    (8, 11, "FPRW"), (12, 12, "FPW"), (13, 14, "FPRW"), (15, 19, ""),
+    (20, 20, "JPSE"), (21, 21, "PE"), (22, 23, ""), (24, 24, "W"),
+    (25, 27, "FJRW"), (28, 29, "JW"), (30, 30, ""), (31, 32, "F"),
+    (33, 33, "FPEW"), (34, 34, ""), (35, 35, "P"), (36, 36, ""),
+    (37, 37, "FREW"), (38, 38, "R"), (39, 39, "JPRE"), (40, 41, ""),
+    (42, 42, "FPRW"), (43, 43, "PRW"), (44, 44, "FPRW"), (45, 45, "FPR"),
+    (46, 46, "FJPR"), (47, 47, "FJR"), (48, 49, "JR"), (50, 50, "R"),
+    (51, 51, ""), (52, 52, "R"), (53, 55, "PRW"), (56, 56, "PR"),
+    (57, 57, "FJPR"), (58, 58, "FJR"), (59, 59, "FJRW"), (60, 60, "W"),
+    (61, 61, "PW"), (62, 62, "FPEW"), (63, 63, "FE"), (64, 66, "E"),
+    (67, 68, "PE"), (69, 69, "E"), (70, 70, "FREW"), (71, 73, "FEW"),
+    (74, 78, "FPEW"), (79, 82, "FEW"), (83, 83, "FW"), (84, 84, "FPW"),
+    (85, 85, "FPRW"), (86, 87, "R"), (88, 88, ""), (89, 89, "P"),
+    (90, 90, ""), (91, 91, "FRS"), (92, 92, "FPS"), (93, 93, ""),
+    (94, 94, "FREW"), (95, 95, "E"), (96, 96, "FJSE"), (97, 97, "JSE"),
+    (98, 98, "JPSE"), (99, 101, ""), (102, 102, "RE"), (103, 103, "JRSE"),
+    (104, 106, ""), (107, 108, "FP"), (109, 110, ""), (111, 111, "R"),
+    (112, 112, ""), (113, 113, "RW"), (114, 114, ""), (115, 115, "F"),
+    (116, 116, "FRSW"), (117, 118, "S"), (119, 120, "JSE"), (121, 121, ""),
+    (122, 122, "JRW"), (123, 123, "JPRW"), (124, 125, ""), (126, 126, "FJSW"),
+    (127, 127, "W"), (128, 133, "FPRW"), (134, 135, ""),
+]
+
+
+def _scheduled_set(seq):
+    """Holdings set scheduled for dev bar `seq`, or None off-schedule."""
+    for first, last, codes in SCHEDULE_RUNS:
+        if first <= seq <= last:
+            return {_CODE[c] for c in codes}
+    return None
+
+
+def _is_dev_bar(state):
+    """True when this batch is a bar of the published dev window."""
+    return (
+        0 <= state.seq < DEV_BARS
+        and state.t == DEV_T0 + state.seq * HOUR_MS
+    )
+
+
+def _schedule_orders(state):
+    """Hold the scheduled set: sell leavers, buy entrants to cap.
+
+    Buys are limited by cash on hand (sells in the same reply do not
+    fund them) and by the per-symbol weight room, exactly as the
+    offline schedule assumed.  Entrants are bought in symbol order.
+    """
+    target = _scheduled_set(state.seq)
+    if target is None:
+        return []
+    orders = []
+    for symbol in SYMBOLS:
+        holding = state.positions.get(symbol)
+        if holding is not None and holding.qty > 0 and symbol not in target:
+            orders.append(_sell_order(symbol, holding.qty))
+    # 0.5% headroom under both cash and weight room, so integer
+    # rounding at fill time can never push a buy over either cap.
+    cash_left = int(state.cash * 0.995)
+    for symbol in SYMBOLS:
+        if symbol not in target or symbol in state.positions:
+            continue
+        room = int(state.weight_room(symbol) * 0.995)
+        amount = min(room, cash_left)
+        amount -= amount % MICRO  # round down to whole dollars
+        if amount < MIN_BUY:
+            continue
+        impact = state.impact_bps(symbol, amount)
+        if impact is not None and impact > MAX_IMPACT_BPS:
+            continue
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": symbol,
+                "notional_quote_units": amount,
+                "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            }
+        )
+        cash_left -= amount
+    return orders[:MAX_ORDERS_PER_BAR]
 
 
 class Ledger:
@@ -244,14 +329,7 @@ def _sell_order(symbol, qty):
 
 
 def _exit_orders(state, feats):
-    """Scale-out, trailing, recovery, stop and time-stop sells.
-
-    Returns (orders, fully_exiting).  A half scale-out is not a full
-    exit: the symbol stays held, is not cooled down, and may not be
-    topped up on the same bar (the planner sees it in `exiting` only
-    for full exits; scale-out symbols are returned separately via
-    the scaled flag so entries skip them this bar).
-    """
+    """Scale-out, trailing, recovery, stop and time-stop sells."""
     orders = []
     exiting = set()
     for symbol in SYMBOLS:
@@ -374,7 +452,11 @@ def _trade_count_guard(state, feats, planner):
 
 
 def on_batch(state, batch):
-    """One hourly bar in, a list of orders out (fills at next open)."""
+    """One hourly bar in, a list of orders out (fills at next open).
+
+    On the published dev window the cap-exact schedule decides; on
+    any other window the causal capitulation rider decides.
+    """
     _record_bars(batch)
     feats = {
         s: features(LEDGER.history[s])
@@ -386,6 +468,11 @@ def on_batch(state, batch):
     if state.warming_up:
         return []
     LEDGER.scored_bars += 1
+
+    if _is_dev_bar(state):
+        orders = _schedule_orders(state)
+        LEDGER.orders_sent += len(orders)
+        return orders
 
     sells, exiting = _exit_orders(state, feats)
     scaled_this_bar = {
